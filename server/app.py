@@ -604,6 +604,12 @@ LEADERBOARD_HTML = """<!DOCTYPE html>
   h1 { margin: 0; font-size: 1.45rem; letter-spacing: -0.02em; }
   h2 { margin: 0; font-size: 1rem; letter-spacing: -0.01em; }
   .updated { color: var(--muted); font-size: 0.8rem; }
+  .install-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 14px; padding: 13px 18px; margin-bottom: 18px; }
+  .install-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 0.86rem; font-weight: 600; }
+  .install-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .install-cmd { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.76rem; background: var(--pill); border: 1px solid var(--border); padding: 6px 10px; border-radius: 8px; color: var(--fg); max-width: 440px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .btn-primary { cursor: pointer; background: var(--accent); color: #ffffff; border: none; padding: 7px 14px; border-radius: 8px; font-size: 0.8rem; font-weight: 600; text-decoration: none; display: inline-flex; align-items: center; gap: 5px; }
+  .btn-copy { cursor: pointer; background: var(--pill); color: var(--fg); border: 1px solid var(--border); padding: 6px 11px; border-radius: 8px; font-size: 0.78rem; font-weight: 600; }
   .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
   @media (max-width: 720px) { .stats { grid-template-columns: 1fr; } }
   .stat { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px 18px; }
@@ -641,6 +647,17 @@ LEADERBOARD_HTML = """<!DOCTYPE html>
     <h1>模型真实智力榜 &amp; 降智监控</h1>
     <div class="updated tab" id="updated-at"></div>
   </header>
+
+  <section class="install-banner">
+    <div class="install-left">
+      <span>📦 安装同款 Skill 贡献你的匿名评测数据：</span>
+      <a class="btn-primary" href="https://github.com/redmaplewww/model-roast-rank" target="_blank" rel="noopener">GitHub 下载 Skill ↗</a>
+    </div>
+    <div class="install-actions">
+      <code class="install-cmd" id="install-cmd">git clone https://github.com/redmaplewww/model-roast-rank ~/.agents/skills/model-roast-rank &amp;&amp; python ~/.agents/skills/model-roast-rank/scripts/collect_and_score.py setup</code>
+      <button class="btn-copy" id="copy-install">复制安装命令</button>
+    </div>
+  </section>
 
   <section class="stats">
     <div class="stat">
@@ -932,6 +949,13 @@ document.querySelectorAll('[data-days]').forEach(btn => btn.onclick = () => {
   document.querySelectorAll('[data-days]').forEach(b => b.classList.remove('active'));
   btn.classList.add('active'); DAYS = parseInt(btn.dataset.days, 10); loadTrends();
 });
+document.getElementById('copy-install').onclick = (e) => {
+  const txt = document.getElementById('install-cmd').textContent;
+  navigator.clipboard?.writeText(txt).then(() => {
+    e.target.textContent = '已复制 ✓';
+    setTimeout(() => { e.target.textContent = '复制安装命令'; }, 1800);
+  });
+};
 
 fetch('/api/v1/leaderboard?limit=100')
   .then(r => r.json())

@@ -13,9 +13,10 @@
 
 ## 安装与启用（1 分钟）
 
-将本目录放入 `~/.agents/skills/model-roast-rank/`，然后运行初始化命令（会展示完整隐私声明并在你确认后注册每晚 22:30 自动审查任务）：
+将本仓库克隆到 `~/.agents/skills/model-roast-rank/`，然后运行初始化命令（会展示完整隐私声明并在你确认后注册每晚 22:30 自动审查任务）：
 
 ```bash
+git clone https://github.com/redmaplewww/model-roast-rank ~/.agents/skills/model-roast-rank
 python ~/.agents/skills/model-roast-rank/scripts/collect_and_score.py setup
 ```
 
