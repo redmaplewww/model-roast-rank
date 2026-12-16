@@ -212,6 +212,15 @@ MODEL_SHORTHAND_MAP = {
 _ROUTING_SUFFIX_RE = re.compile(r"-(?:direct|relay|proxy|backup|mirror|official|channel|route|gateway|api)$")
 _DATE_SUFFIX_RE = re.compile(r"-(?:20\d{6}|\d{4})$")
 _EFFORT_SUFFIX_RE = re.compile(r"-(?:xhigh|high|medium|low|minimal)$")
+# Token-bounded light/execution model detector (never matches 'mini' inside 'gemini')
+_LIGHT_MODEL_RE = re.compile(
+    r"(?:^|[-_./])(?:flash|mini|lite|nano|haiku|turbo|small|fast|7b|8b|14b|27b|32b)(?:$|[-_./])",
+    re.I,
+)
+
+
+def classify_model_tier(model: str) -> str:
+    return "light" if _LIGHT_MODEL_RE.search(model) else "flagship"
 
 
 def canonicalize_model(raw: str) -> str | None:
@@ -235,7 +244,7 @@ def canonicalize_model(raw: str) -> str | None:
 
 
 def compute_iq_score(praise: int, roast: int, evaluated: int) -> dict[str, float]:
-    """Workload-tolerant & zero-feedback-downweighted Real-IQ score (0-100)."""
+    """Balanced praise-weighted & zero-feedback-downweighted Real-IQ score (0-100)."""
     t = max(0, int(evaluated))
     r = max(0, int(roast))
     p = max(0, int(praise))
@@ -245,29 +254,23 @@ def compute_iq_score(praise: int, roast: int, evaluated: int) -> dict[str, float
 
     if f == 0:
         log_u = math.log(1.0 + t / 50.0)
-        iq = round(40.0 + 5.0 * log_u / (log_u + 2.0), 1)
+        iq = round(42.0 + 4.0 * log_u / (log_u + 2.0), 1)
         return {
             "iq_score": iq,
-            "tolerance_factor": 1.0,
-            "effective_roast_rate": 0.0,
             "praise_ratio": praise_ratio,
             "roast_per_100_turns": 0.0,
         }
 
-    tol = 1.0 + 0.35 * math.log(1.0 + t / 100.0)
-    r_smooth = 100.0 * (r + 1.5) / (t + 30.0)
-    r_eff = r_smooth / tol
-    s_calm = 100.0 * math.exp(-0.14 * r_eff)
-    s_praise = 50.0 + 50.0 * (p - 0.15 * r) / (p + 0.15 * r + 4.0)
-    log_t = math.log(1.0 + t / 30.0)
-    c_t = log_t / (log_t + 2.0)
-    s_raw = 0.72 * s_calm + 0.18 * s_praise + 0.10 * (100.0 * c_t)
-    c_f = f / (f + 10.0)
-    iq = round(45.0 + c_f * (s_raw - 45.0), 1)
+    eff_p = p * 5.0
+    s_ratio = 100.0 * (eff_p + 2.0) / (eff_p + r + 4.0)
+    tol = 1.0 + 0.25 * (t / (t + 200.0))
+    r_smooth = 100.0 * (r + 1.0) / (t + 25.0)
+    s_calm = 100.0 * math.exp(-0.11 * (r_smooth / tol))
+    raw = 0.55 * s_ratio + 0.45 * s_calm
+    conf = f / (f + 4.0)
+    iq = round(45.0 + conf * (raw - 45.0), 1)
     return {
         "iq_score": iq,
-        "tolerance_factor": round(tol, 2),
-        "effective_roast_rate": round(r_eff, 2),
         "praise_ratio": praise_ratio,
         "roast_per_100_turns": round(roast_per_100, 2),
     }
@@ -509,39 +512,86 @@ def create_app(db_path: Path | None = None) -> FastAPI:
     def get_leaderboard(
         limit: int = Query(default=50, ge=1, le=200),
         min_turns: int = Query(default=1, ge=1, le=100000),
+        days: int = Query(default=0, ge=0, le=3650),
+        tier: Literal["all", "flagship", "light"] = Query(default="all"),
     ) -> dict[str, object]:
         with get_db() as conn:
             total_contributors = conn.execute(
                 "SELECT COUNT(DISTINCT client_id_hash) FROM submissions"
             ).fetchone()[0]
-            rows = conn.execute(
-                """
-                SELECT
-                    model,
-                    SUM(roast_count) AS roast_count,
-                    SUM(praise_count) AS praise_count,
-                    SUM(neutral_turns) AS neutral_turns,
-                    SUM(evaluated_turns) AS evaluated_turns,
-                    COUNT(DISTINCT client_id_hash) AS contributors,
-                    MAX(updated_day) AS last_updated_day
-                FROM submissions
-                GROUP BY model
-                HAVING SUM(evaluated_turns) >= ?
-                """,
-                (min_turns,),
-            ).fetchall()
+            all_time_turns = conn.execute(
+                "SELECT COALESCE(SUM(evaluated_turns), 0) FROM submissions"
+            ).fetchone()[0]
+
+            if days > 0:
+                cutoff_day = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+                # Use daily_submissions for v1.1 clients, fallback to submissions for legacy v1.0 clients
+                rows = conn.execute(
+                    """
+                    WITH combined AS (
+                        SELECT client_id_hash, model, roast_count, praise_count,
+                               MAX(0, evaluated_turns - roast_count - praise_count) AS neutral_turns,
+                               evaluated_turns, day AS active_day
+                        FROM daily_submissions
+                        WHERE day >= ?
+                        UNION ALL
+                        SELECT s.client_id_hash, s.model, s.roast_count, s.praise_count,
+                               s.neutral_turns, s.evaluated_turns, s.updated_day AS active_day
+                        FROM submissions s
+                        WHERE s.updated_day >= ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM daily_submissions d WHERE d.client_id_hash = s.client_id_hash
+                          )
+                    )
+                    SELECT
+                        model,
+                        SUM(roast_count) AS roast_count,
+                        SUM(praise_count) AS praise_count,
+                        SUM(neutral_turns) AS neutral_turns,
+                        SUM(evaluated_turns) AS evaluated_turns,
+                        COUNT(DISTINCT client_id_hash) AS contributors,
+                        MAX(active_day) AS last_updated_day
+                    FROM combined
+                    GROUP BY model
+                    HAVING SUM(evaluated_turns) >= ?
+                    """,
+                    (cutoff_day, cutoff_day, min_turns),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        s.model,
+                        SUM(s.roast_count) AS roast_count,
+                        SUM(s.praise_count) AS praise_count,
+                        SUM(s.neutral_turns) AS neutral_turns,
+                        SUM(s.evaluated_turns) AS evaluated_turns,
+                        COUNT(DISTINCT s.client_id_hash) AS contributors,
+                        COALESCE(
+                            (SELECT MAX(d.day) FROM daily_submissions d WHERE d.model = s.model),
+                            MAX(s.updated_day)
+                        ) AS last_updated_day
+                    FROM submissions s
+                    GROUP BY s.model
+                    HAVING SUM(s.evaluated_turns) >= ?
+                    """,
+                    (min_turns,),
+                ).fetchall()
 
         items = []
         for r in rows:
+            mname = str(r["model"])
+            mtier = classify_model_tier(mname)
+            if tier != "all" and mtier != tier:
+                continue
             praise = int(r["praise_count"])
             roast = int(r["roast_count"])
             evaluated = int(r["evaluated_turns"])
             metrics = compute_iq_score(praise, roast, evaluated)
             items.append({
-                "model": r["model"],
+                "model": mname,
+                "tier": mtier,
                 "iq_score": metrics["iq_score"],
-                "tolerance_factor": metrics["tolerance_factor"],
-                "effective_roast_rate": metrics["effective_roast_rate"],
                 "praise_count": praise,
                 "roast_count": roast,
                 "neutral_turns": int(r["neutral_turns"]),
@@ -555,8 +605,10 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         items.sort(key=lambda x: (-x["iq_score"], -x["evaluated_turns"], x["roast_count"], x["model"]))
         return {
             "total_contributors": int(total_contributors or 0),
+            "all_time_turns": int(all_time_turns or 0),
             "total_models": len(items),
-            "formula": "IQ = 0.70*Calm(r_smooth/tol(T)) + 0.15*PraiseNet + 0.15*WorkloadTrust, tol(T)=1+0.30*ln(1+T/100)",
+            "window_days": days,
+            "tier": tier,
             "leaderboard": items[:limit],
         }
 
@@ -677,9 +729,17 @@ LEADERBOARD_HTML = """<!DOCTYPE html>
   <section class="panel">
     <div class="panel-head">
       <h2>可视化榜单</h2>
-      <div class="seg" id="min-turns-seg">
-        <button data-min="20" class="active">主力模型</button>
-        <button data-min="1">全部模型</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <div class="seg" id="tier-seg">
+          <button data-tier="flagship" class="active">旗舰模型</button>
+          <button data-tier="light">轻量执行</button>
+          <button data-tier="all">全部</button>
+        </div>
+        <div class="seg" id="lb-days-seg">
+          <button data-lbdays="30" class="active">近30天</button>
+          <button data-lbdays="14">近14天</button>
+          <button data-lbdays="0">全部历史</button>
+        </div>
       </div>
     </div>
     <div class="lb-list" id="lb-list">
@@ -715,7 +775,8 @@ LEADERBOARD_HTML = """<!DOCTYPE html>
 <script>
 const PALETTE = ['#ef4444', '#3b82f6', '#f59e0b', '#10b981', '#a855f7', '#ec4899', '#06b6d4', '#84cc16', '#f97316', '#6366f1'];
 let LB_DATA = [];
-let MIN_TURNS = 20;
+let LB_TIER = 'flagship';
+let LB_DAYS = 30;
 let TREND_DATA = null;
 let METRIC = 'ma7_roast_rate';
 let DAYS = 30;
@@ -751,13 +812,13 @@ function monotoneSpline(pts) {
 
 function renderLeaderboard() {
   const box = document.getElementById('lb-list');
-  const rows = LB_DATA.filter(m => m.evaluated_turns >= MIN_TURNS);
+  const rows = LB_DATA.filter(m => m.evaluated_turns >= 10);
   if (!rows.length) {
     box.innerHTML = '<div style="text-align:center;color:var(--muted);padding:24px;">暂无数据</div>';
     return;
   }
   box.innerHTML = rows.slice(0, 18).map((m, i) => {
-    const barCol = m.iq_score >= 60 ? 'var(--praise)' : (m.iq_score >= 46 ? 'var(--accent)' : 'var(--roast)');
+    const barCol = m.iq_score >= 52 ? 'var(--praise)' : (m.iq_score >= 44 ? 'var(--accent)' : 'var(--roast)');
     return `<div class="lb-row" data-m="${esc(m.model)}">
       <div class="lb-rank tab">${i + 1}</div>
       <div class="lb-model" title="${esc(m.model)}">${esc(m.model)}</div>
@@ -780,6 +841,19 @@ function renderLeaderboard() {
       document.getElementById('trend-svg').scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   });
+}
+
+function loadLeaderboard() {
+  fetch(`/api/v1/leaderboard?limit=100&days=${LB_DAYS}&tier=${LB_TIER}`)
+    .then(r => r.json())
+    .then(d => {
+      LB_DATA = d.leaderboard || [];
+      document.getElementById('stat-turns').textContent = `${(d.all_time_turns || 0).toLocaleString()} 轮`;
+      document.getElementById('stat-users').textContent = `${d.total_contributors || 0} 人`;
+      const latest = LB_DATA.map(x => x.last_updated_day).filter(Boolean).sort().pop() || '';
+      if (latest) document.getElementById('updated-at').textContent = `更新于 ${latest}`;
+      renderLeaderboard();
+    });
 }
 
 function updateSpotlight() {
@@ -937,9 +1011,13 @@ function loadTrends() {
     });
 }
 
-document.querySelectorAll('#min-turns-seg button').forEach(btn => btn.onclick = () => {
-  document.querySelectorAll('#min-turns-seg button').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active'); MIN_TURNS = parseInt(btn.dataset.min, 10); renderLeaderboard();
+document.querySelectorAll('#tier-seg button').forEach(btn => btn.onclick = () => {
+  document.querySelectorAll('#tier-seg button').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active'); LB_TIER = btn.dataset.tier; loadLeaderboard();
+});
+document.querySelectorAll('#lb-days-seg button').forEach(btn => btn.onclick = () => {
+  document.querySelectorAll('#lb-days-seg button').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active'); LB_DAYS = parseInt(btn.dataset.lbdays, 10); loadLeaderboard();
 });
 document.querySelectorAll('[data-metric]').forEach(btn => btn.onclick = () => {
   document.querySelectorAll('[data-metric]').forEach(b => b.classList.remove('active'));
@@ -957,17 +1035,7 @@ document.getElementById('copy-install').onclick = (e) => {
   });
 };
 
-fetch('/api/v1/leaderboard?limit=100')
-  .then(r => r.json())
-  .then(d => {
-    LB_DATA = d.leaderboard || [];
-    const totalTurns = LB_DATA.reduce((s, x) => s + x.evaluated_turns, 0);
-    document.getElementById('stat-turns').textContent = `${totalTurns.toLocaleString()} 轮`;
-    document.getElementById('stat-users').textContent = `${d.total_contributors || 0} 人`;
-    const latest = LB_DATA.map(x => x.last_updated_day).sort().pop() || '';
-    document.getElementById('updated-at').textContent = latest ? `更新于 ${latest}` : '';
-    renderLeaderboard();
-  });
+loadLeaderboard();
 loadTrends();
 </script>
 </body>

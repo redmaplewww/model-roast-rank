@@ -88,24 +88,22 @@ def save_config(cfg: dict[str, Any], config_path: Path | None = None) -> Path:
 
 
 def compute_local_iq(praise: int, roast: int, evaluated: int) -> float:
-    """Workload-tolerant & zero-feedback-downweighted Real-IQ score (0-100)."""
+    """Balanced praise-weighted & zero-feedback-downweighted score (0-100)."""
     t = max(0, int(evaluated))
     r = max(0, int(roast))
     p = max(0, int(praise))
     f = p + r
     if f == 0:
         log_u = math.log(1.0 + t / 50.0)
-        return round(40.0 + 5.0 * log_u / (log_u + 2.0), 1)
-    tol = 1.0 + 0.35 * math.log(1.0 + t / 100.0)
-    r_smooth = 100.0 * (r + 1.5) / (t + 30.0)
-    r_eff = r_smooth / tol
-    s_calm = 100.0 * math.exp(-0.14 * r_eff)
-    s_praise = 50.0 + 50.0 * (p - 0.15 * r) / (p + 0.15 * r + 4.0)
-    log_t = math.log(1.0 + t / 30.0)
-    c_t = log_t / (log_t + 2.0)
-    s_raw = 0.72 * s_calm + 0.18 * s_praise + 0.10 * (100.0 * c_t)
-    c_f = f / (f + 10.0)
-    return round(45.0 + c_f * (s_raw - 45.0), 1)
+        return round(42.0 + 4.0 * log_u / (log_u + 2.0), 1)
+    eff_p = p * 5.0
+    s_ratio = 100.0 * (eff_p + 2.0) / (eff_p + r + 4.0)
+    tol = 1.0 + 0.25 * (t / (t + 200.0))
+    r_smooth = 100.0 * (r + 1.0) / (t + 25.0)
+    s_calm = 100.0 * math.exp(-0.11 * (r_smooth / tol))
+    raw = 0.55 * s_ratio + 0.45 * s_calm
+    conf = f / (f + 4.0)
+    return round(45.0 + conf * (raw - 45.0), 1)
 
 
 def print_model_table(models: list[dict[str, Any]], title: str = "Local Model Roast/Praise Summary") -> None:

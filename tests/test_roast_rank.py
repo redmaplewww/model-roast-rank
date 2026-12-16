@@ -239,6 +239,16 @@ class TestAdaptersAndHybridFlow(unittest.TestCase):
                 # gpt-6.3-astra (1 praise, 0 roast) should outrank deepseek-v4 (0 praise, 1 roast)
                 self.assertGreater(lb_by_m["gpt-6.3-astra"]["iq_score"], lb_by_m["deepseek-v4"]["iq_score"])
 
+                # Tier classification & 30d window API
+                self.assertEqual(server_app.classify_model_tier("gemini-4-carbon"), "flagship")
+                self.assertEqual(server_app.classify_model_tier("gemini-4-neon"), "flagship")
+                self.assertEqual(server_app.classify_model_tier("claude-opus-5-5"), "flagship")
+                self.assertEqual(server_app.classify_model_tier("deepseek-v4.1-flash"), "light")
+                self.assertEqual(server_app.classify_model_tier("gpt-5-mini"), "light")
+
+                lb_f = client.get("/api/v1/leaderboard?days=30&tier=flagship").json()
+                self.assertTrue(all(x["tier"] == "flagship" for x in lb_f["leaderboard"]))
+
                 # HTML leaderboard + trends API render cleanly
                 r_html = client.get("/")
                 self.assertEqual(r_html.status_code, 200)
