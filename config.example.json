@@ -1,0 +1,13 @@
+{
+  "server_url": "http://129.211.3.209:8866",
+  "api_key": "",
+  "days": 30,
+  "nightly_time": "22:30",
+  "telemetry_consent": false,
+  "enabled_agents": [
+    "antigravity",
+    "claude_code",
+    "codex_cli",
+    "zcode"
+  ]
+}

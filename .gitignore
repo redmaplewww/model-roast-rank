@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pyo
+*.db
+*.db-shm
+*.db-wal
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+Thumbs.db
+config.json
+payload.json
+pending_review.json
+nightly.log
