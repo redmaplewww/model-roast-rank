@@ -192,29 +192,78 @@ def verify_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Key
         raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key.")
 
 
-def compute_iq_score(praise: int, roast: int, evaluated: int) -> dict[str, float]:
-    """Workload-tolerant Real-IQ composite score (0-100).
+NON_MODEL_NAMES = frozenset({
+    "unknown", "none", "null", "<synthetic>", "synthetic", "default",
+    "codex-auto-review", "auto-review", "review-agent", "subagent",
+})
+MODEL_SHORTHAND_MAP = {
+    "dsv4.1f": "deepseek-v4.1-flash",
+    "dsv41f": "deepseek-v4.1-flash",
+    "dsv4f": "deepseek-v4-flash",
+    "dsv4p": "deepseek-v4-pro",
+    "ds-v4.1-flash": "deepseek-v4.1-flash",
+    "ds-v4-flash": "deepseek-v4-flash",
+    "ds-v4-pro": "deepseek-v4-pro",
+    "dsr1": "deepseek-r1",
+    "dsv3": "deepseek-v3",
+    "glm5.3": "glm-5.3",
+    "glm5.4": "glm-5.4",
+}
+_ROUTING_SUFFIX_RE = re.compile(r"-(?:direct|relay|proxy|backup|mirror|official|channel|route|gateway|api)$")
+_DATE_SUFFIX_RE = re.compile(r"-(?:20\d{6}|\d{4})$")
+_EFFORT_SUFFIX_RE = re.compile(r"-(?:xhigh|high|medium|low|minimal)$")
 
-    Heavily-used models carry harder tasks and earn a logarithmic roast-rate
-    tolerance multiplier `tol(T) = 1 + 0.30 * ln(1 + T / 100)`, plus Bayesian
-    smoothing so tiny samples cannot outrank proven daily workhorses.
-    """
+
+def canonicalize_model(raw: str) -> str | None:
+    s = raw.strip().lower()
+    if "/" in s:
+        s = s.split("/")[-1]
+    if not s or s in NON_MODEL_NAMES or "auto-review" in s:
+        return None
+    while True:
+        prev = s
+        s = _ROUTING_SUFFIX_RE.sub("", s)
+        s = _DATE_SUFFIX_RE.sub("", s)
+        s = _EFFORT_SUFFIX_RE.sub("", s)
+        s = s.strip("-._:")
+        if s == prev or not s:
+            break
+    s = MODEL_SHORTHAND_MAP.get(s, s)
+    if not s or s in NON_MODEL_NAMES or "auto-review" in s or not MODEL_RE.match(s):
+        return None
+    return s
+
+
+def compute_iq_score(praise: int, roast: int, evaluated: int) -> dict[str, float]:
+    """Workload-tolerant & zero-feedback-downweighted Real-IQ score (0-100)."""
     t = max(0, int(evaluated))
     r = max(0, int(roast))
     p = max(0, int(praise))
-    feedback = p + r
+    f = p + r
     roast_per_100 = 100.0 * r / max(1, t)
+    praise_ratio = round(100.0 * p / f, 1) if f > 0 else 50.0
 
-    tol = 1.0 + 0.30 * math.log(1.0 + t / 100.0)
-    r_smooth = 100.0 * (r + 1.0) / (t + 25.0)
+    if f == 0:
+        log_u = math.log(1.0 + t / 50.0)
+        iq = round(40.0 + 5.0 * log_u / (log_u + 2.0), 1)
+        return {
+            "iq_score": iq,
+            "tolerance_factor": 1.0,
+            "effective_roast_rate": 0.0,
+            "praise_ratio": praise_ratio,
+            "roast_per_100_turns": 0.0,
+        }
+
+    tol = 1.0 + 0.35 * math.log(1.0 + t / 100.0)
+    r_smooth = 100.0 * (r + 1.5) / (t + 30.0)
     r_eff = r_smooth / tol
-
-    s_calm = 100.0 * math.exp(-0.11 * r_eff)
-    s_praise = 50.0 + 50.0 * (p - 0.15 * r) / (p + 0.15 * r + 5.0)
-    log_t = math.log(1.0 + t / 20.0)
-    s_trust = 100.0 * log_t / (log_t + 2.5)
-    iq = round(0.70 * s_calm + 0.15 * s_praise + 0.15 * s_trust, 1)
-    praise_ratio = round(100.0 * p / feedback, 1) if feedback > 0 else 50.0
+    s_calm = 100.0 * math.exp(-0.14 * r_eff)
+    s_praise = 50.0 + 50.0 * (p - 0.15 * r) / (p + 0.15 * r + 4.0)
+    log_t = math.log(1.0 + t / 30.0)
+    c_t = log_t / (log_t + 2.0)
+    s_raw = 0.72 * s_calm + 0.18 * s_praise + 0.10 * (100.0 * c_t)
+    c_f = f / (f + 10.0)
+    iq = round(45.0 + c_f * (s_raw - 45.0), 1)
     return {
         "iq_score": iq,
         "tolerance_factor": round(tol, 2),
@@ -387,9 +436,31 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         _check_rate_limit(_PEER_HITS, peer_hash, MAX_SUBMITS_PER_PEER_HOUR)
         _check_rate_limit(_CLIENT_HITS, payload.client_id_hash, MAX_SUBMITS_PER_CLIENT_HOUR)
 
+        # Canonicalize & merge aliases server-side too (blocks non-models like codex-auto-review from older clients)
+        merged_m: dict[str, dict[str, int]] = {}
+        for m in payload.models:
+            cm = canonicalize_model(m.model)
+            if not cm:
+                continue
+            b = merged_m.setdefault(cm, {"r": 0, "p": 0, "n": 0, "e": 0})
+            b["r"] += m.roast_count
+            b["p"] += m.praise_count
+            b["n"] += m.neutral_turns
+            b["e"] += m.evaluated_turns
+
+        merged_d: dict[tuple[str, str], dict[str, int]] = {}
+        for d in payload.daily_series:
+            cm = canonicalize_model(d.model)
+            if not cm:
+                continue
+            b = merged_d.setdefault((d.day, cm), {"r": 0, "p": 0, "e": 0})
+            b["r"] += d.roast_count
+            b["p"] += d.praise_count
+            b["e"] += d.evaluated_turns
+
         with get_db() as conn:
             conn.execute("DELETE FROM submissions WHERE client_id_hash = ?", (payload.client_id_hash,))
-            for m in payload.models:
+            for cm, b in merged_m.items():
                 conn.execute(
                     """
                     INSERT INTO submissions (
@@ -399,18 +470,18 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                     """,
                     (
                         payload.client_id_hash,
-                        m.model,
-                        m.roast_count,
-                        m.praise_count,
-                        m.neutral_turns,
-                        m.evaluated_turns,
+                        cm,
+                        b["r"],
+                        b["p"],
+                        b["n"],
+                        b["e"],
                         payload.window_days,
                         payload.submitted_at_day,
                     ),
                 )
             if payload.daily_series:
                 conn.execute("DELETE FROM daily_submissions WHERE client_id_hash = ?", (payload.client_id_hash,))
-                for d in payload.daily_series:
+                for (day_k, cm), b in merged_d.items():
                     conn.execute(
                         """
                         INSERT INTO daily_submissions (
@@ -419,18 +490,18 @@ def create_app(db_path: Path | None = None) -> FastAPI:
                         """,
                         (
                             payload.client_id_hash,
-                            d.day,
-                            d.model,
-                            d.roast_count,
-                            d.praise_count,
-                            d.evaluated_turns,
+                            day_k,
+                            cm,
+                            b["r"],
+                            b["p"],
+                            b["e"],
                         ),
                     )
             conn.commit()
         return {
             "accepted": True,
-            "models_recorded": len(payload.models),
-            "daily_points_recorded": len(payload.daily_series),
+            "models_recorded": len(merged_m),
+            "daily_points_recorded": len(merged_d),
             "submitted_at_day": payload.submitted_at_day,
         }
 
@@ -511,7 +582,7 @@ LEADERBOARD_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>模型真实智力榜 & 降智监控 · Model Roast-Rank</title>
+<title>模型真实智力榜 & 降智监控</title>
 <style>
   :root {
     --bg: #f5f6f8; --card: #ffffff; --fg: #111827; --muted: #6b7280;
@@ -526,41 +597,33 @@ LEADERBOARD_HTML = """<!DOCTYPE html>
     }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); padding: 28px 16px 48px; }
-  .wrap { max-width: 980px; margin: 0 auto; }
+  body { margin: 0; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); padding: 28px 16px 40px; }
+  .wrap { max-width: 960px; margin: 0 auto; }
   .tab { font-variant-numeric: tabular-nums; }
-  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 12px; margin-bottom: 20px; }
-  .eyebrow { display: inline-flex; align-items: center; gap: 7px; font-size: 0.78rem; color: var(--muted); margin-bottom: 4px; }
-  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--praise); display: inline-block; }
-  h1 { margin: 0; font-size: 1.5rem; letter-spacing: -0.025em; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 18px; }
+  h1 { margin: 0; font-size: 1.45rem; letter-spacing: -0.02em; }
   h2 { margin: 0; font-size: 1rem; letter-spacing: -0.01em; }
-  .sub { color: var(--muted); font-size: 0.82rem; margin-top: 3px; }
-  /* Top 2+1 Minimal Stat Strip */
-  .stats { display: grid; grid-template-columns: 1.4fr 1fr 1.2fr; gap: 12px; margin-bottom: 20px; }
+  .updated { color: var(--muted); font-size: 0.8rem; }
+  .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
   @media (max-width: 720px) { .stats { grid-template-columns: 1fr; } }
-  .stat { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 15px 18px; }
-  .stat-k { font-size: 0.76rem; color: var(--muted); }
-  .stat-v { font-size: 1.65rem; font-weight: 700; margin-top: 4px; letter-spacing: -0.02em; }
-  .stat-s { font-size: 0.76rem; color: var(--muted); margin-top: 4px; }
-  /* Shared Card */
-  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 18px 20px; margin-bottom: 20px; }
+  .stat { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px 18px; }
+  .stat-k { font-size: 0.78rem; color: var(--muted); }
+  .stat-v { font-size: 1.6rem; font-weight: 700; margin-top: 4px; letter-spacing: -0.02em; }
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 18px 20px; margin-bottom: 18px; }
   .panel-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 14px; }
   .seg { display: inline-flex; padding: 3px; border-radius: 9px; background: var(--pill); border: 1px solid var(--border); gap: 2px; }
   .seg button { cursor: pointer; border: none; background: transparent; color: var(--muted); padding: 4px 10px; border-radius: 6px; font-size: 0.78rem; transition: all 140ms ease; }
   .seg button.active { background: var(--card); color: var(--fg); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.1); }
-  /* Visual Bar Leaderboard */
   .lb-list { display: flex; flex-direction: column; gap: 6px; }
-  .lb-row { display: grid; grid-template-columns: 28px minmax(150px, 1.3fr) minmax(130px, 2fr) 54px 115px 78px; align-items: center; gap: 12px; padding: 9px 10px; border-radius: 10px; cursor: pointer; transition: background 120ms ease; }
-  @media (max-width: 720px) { .lb-row { grid-template-columns: 24px 1fr 50px 72px; } .lb-hide-sm { display: none; } }
+  .lb-row { display: grid; grid-template-columns: 28px minmax(150px, 1.3fr) minmax(140px, 2fr) 52px 116px 74px; align-items: center; gap: 12px; padding: 9px 10px; border-radius: 10px; cursor: pointer; transition: background 120ms ease; }
+  @media (max-width: 720px) { .lb-row { grid-template-columns: 24px 1fr 48px 68px; } .lb-hide-sm { display: none; } }
   .lb-row:hover { background: var(--pill); }
   .lb-rank { font-size: 0.8rem; color: var(--muted); font-weight: 600; text-align: center; }
-  .lb-model { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.84rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: flex; align-items: center; gap: 7px; }
+  .lb-model { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.85rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .lb-track { height: 10px; border-radius: 999px; background: var(--pill); overflow: hidden; }
   .lb-fill { height: 100%; border-radius: 999px; transition: width 320ms ease; }
   .lb-iq { text-align: right; font-weight: 700; font-size: 0.94rem; }
-  .lb-meta { text-align: right; font-size: 0.76rem; color: var(--muted); white-space: nowrap; }
-  .tol-tag { font-size: 0.7rem; padding: 1px 6px; border-radius: 999px; background: var(--pill); border: 1px solid var(--border); color: var(--muted); font-weight: 500; }
-  /* Trend Chart */
+  .lb-meta { text-align: right; font-size: 0.78rem; color: var(--muted); white-space: nowrap; }
   .chips { display: flex; gap: 6px; flex-wrap: wrap; padding-top: 10px; border-top: 1px solid var(--border); margin-bottom: 10px; }
   .chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); font-size: 0.76rem; cursor: pointer; user-select: none; background: var(--pill); opacity: 0.42; font-family: ui-monospace, SFMono-Regular, monospace; transition: all 140ms ease; }
   .chip.on { opacity: 1; background: var(--card); font-weight: 600; }
@@ -570,62 +633,46 @@ LEADERBOARD_HTML = """<!DOCTYPE html>
   .curve-line { transition: opacity 150ms ease, stroke-width 150ms ease; }
   .curve-area { transition: opacity 150ms ease; }
   .tooltip { position: absolute; pointer-events: none; background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; font-size: 0.78rem; box-shadow: 0 10px 28px rgba(0,0,0,0.2); display: none; z-index: 20; min-width: 220px; }
-  .foot { font-size: 0.75rem; color: var(--muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <div>
-      <div class="eyebrow"><span class="live-dot"></span><span>实时汇总 · 严格零原文脱敏 · 高频主力模型享有容忍度加成</span></div>
-      <h1>模型真实智力榜 &amp; 降智监控</h1>
-    </div>
-    <div class="sub tab" id="updated-at">正在同步...</div>
+    <h1>模型真实智力榜 &amp; 降智监控</h1>
+    <div class="updated tab" id="updated-at"></div>
   </header>
 
-  <!-- 1. 数据总量 + 2. 采集用户数 + 降智快讯 -->
   <section class="stats">
     <div class="stat">
-      <div class="stat-k">数据总量（有效交互轮数）</div>
+      <div class="stat-k">数据总量</div>
       <div class="stat-v tab" id="stat-turns">—</div>
-      <div class="stat-s tab" id="stat-detail">加载中...</div>
     </div>
     <div class="stat">
       <div class="stat-k">采集用户数</div>
       <div class="stat-v tab" id="stat-users">—</div>
-      <div class="stat-s">匿名哈希去重 · 零原文零 IP</div>
     </div>
     <div class="stat">
-      <div class="stat-k">降智预警焦点</div>
+      <div class="stat-k">降智预警</div>
       <div class="stat-v" id="stat-alert" style="font-size:1.1rem;font-family:monospace;color:var(--roast);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">—</div>
-      <div class="stat-s tab" id="stat-alert-sub">监测前后半程被喷率变化</div>
     </div>
   </section>
 
-  <!-- 3. 可视化榜单 -->
   <section class="panel">
     <div class="panel-head">
-      <div>
-        <h2>模型真实智力可视化榜单</h2>
-        <div class="sub">轮数越高的主力模型享受更高自然容忍度（点击任意模型可在下方降智曲线中聚焦）</div>
-      </div>
+      <h2>可视化榜单</h2>
       <div class="seg" id="min-turns-seg">
-        <button data-min="20" class="active">主力模型 (≥20轮)</button>
+        <button data-min="20" class="active">主力模型</button>
         <button data-min="1">全部模型</button>
       </div>
     </div>
     <div class="lb-list" id="lb-list">
-      <div style="text-align:center;color:var(--muted);padding:24px;font-size:0.85rem;">正在加载榜单...</div>
+      <div style="text-align:center;color:var(--muted);padding:24px;font-size:0.85rem;">加载中...</div>
     </div>
   </section>
 
-  <!-- 4. 降智曲线 -->
-  <section class="panel">
+  <section class="panel" style="margin-bottom:0;">
     <div class="panel-head">
-      <div>
-        <h2>降智监控曲线（每百轮开喷频率）</h2>
-        <div class="sub">曲线走高 = 近期被喷更频繁 · 7日加权滑动均值平滑单日抖动</div>
-      </div>
+      <h2>降智曲线</h2>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         <div class="seg">
           <button data-metric="ma7_roast_rate" class="active">7日滑动%</button>
@@ -646,11 +693,6 @@ LEADERBOARD_HTML = """<!DOCTYPE html>
       <div class="tooltip" id="tooltip"></div>
     </div>
   </section>
-
-  <div class="foot">
-    <span>评分说明：综合抗喷稳定分（70%，按用量对数加权容忍）+ 夸喷净口碑（15%）+ 主力承压信赖（15%）</span>
-    <span>开源 Skill：<code>model-roast-rank</code></span>
-  </div>
 </div>
 
 <script>
@@ -694,18 +736,14 @@ function renderLeaderboard() {
   const box = document.getElementById('lb-list');
   const rows = LB_DATA.filter(m => m.evaluated_turns >= MIN_TURNS);
   if (!rows.length) {
-    box.innerHTML = '<div style="text-align:center;color:var(--muted);padding:24px;">暂无符合条件的数据</div>';
+    box.innerHTML = '<div style="text-align:center;color:var(--muted);padding:24px;">暂无数据</div>';
     return;
   }
   box.innerHTML = rows.slice(0, 18).map((m, i) => {
-    const barCol = m.iq_score >= 70 ? 'var(--praise)' : (m.iq_score >= 52 ? 'var(--accent)' : 'var(--roast)');
-    const tol = m.tolerance_factor ? `${m.tolerance_factor.toFixed(2)}×` : '';
+    const barCol = m.iq_score >= 60 ? 'var(--praise)' : (m.iq_score >= 46 ? 'var(--accent)' : 'var(--roast)');
     return `<div class="lb-row" data-m="${esc(m.model)}">
       <div class="lb-rank tab">${i + 1}</div>
-      <div class="lb-model" title="${esc(m.model)}">
-        <span>${esc(m.model)}</span>
-        ${tol && m.evaluated_turns >= 100 ? `<span class="tol-tag" title="重度主力容忍度加成">容忍${tol}</span>` : ''}
-      </div>
+      <div class="lb-model" title="${esc(m.model)}">${esc(m.model)}</div>
       <div class="lb-track lb-hide-sm"><div class="lb-fill" style="width:${Math.min(100, m.iq_score).toFixed(1)}%;background:${barCol}"></div></div>
       <div class="lb-iq tab" style="color:${barCol}">${m.iq_score.toFixed(1)}</div>
       <div class="lb-meta lb-hide-sm tab">
@@ -765,7 +803,7 @@ function renderChart() {
   const tip = document.getElementById('tooltip');
   const days = TREND_DATA?.days || [];
   if (!days.length || !ACTIVE_MODELS.size) {
-    svg.innerHTML = `<text x="470" y="165" text-anchor="middle" fill="var(--muted)" font-size="13">${days.length ? '点击上方模型标签对比曲线' : '暂无趋势数据'}</text>`;
+    svg.innerHTML = `<text x="470" y="165" text-anchor="middle" fill="var(--muted)" font-size="13">${days.length ? '选择模型查看曲线' : '暂无数据'}</text>`;
     return;
   }
   const W = 940, H = 330, L = 48, R = 20, T = 18, B = 36;
@@ -796,7 +834,6 @@ function renderChart() {
   if (maxVal >= 12) {
     const y10 = yOf(10);
     parts.push(`<line x1="${L}" y1="${y10.toFixed(1)}" x2="${W - R}" y2="${y10.toFixed(1)}" stroke="var(--roast)" stroke-opacity="0.35" stroke-dasharray="6 4" />`);
-    parts.push(`<text x="${W - R - 4}" y="${(y10 - 6).toFixed(1)}" text-anchor="end" fill="var(--roast)" fill-opacity="0.75" font-size="10.5">10% 警戒线</text>`);
   }
   const step = Math.max(1, Math.ceil(days.length / 8));
   days.forEach((d, i) => {
@@ -874,10 +911,9 @@ function loadTrends() {
       const alerts = d.degradation_alerts || [];
       const bigDeg = alerts.find(a => a.status === 'degrading' && a.recent_turns >= 50) || alerts.find(a => a.status === 'degrading');
       if (bigDeg) {
-        document.getElementById('stat-alert').textContent = bigDeg.model;
-        document.getElementById('stat-alert-sub').textContent = `▲ 被喷率 ${bigDeg.baseline_rate.toFixed(1)}% → ${bigDeg.recent_rate.toFixed(1)}% (+${bigDeg.delta_pp.toFixed(1)}pp)`;
+        document.getElementById('stat-alert').textContent = `${bigDeg.model} (+${bigDeg.delta_pp.toFixed(1)}pp)`;
       } else {
-        document.getElementById('stat-alert').textContent = '暂无显著降智';
+        document.getElementById('stat-alert').textContent = '平稳';
         document.getElementById('stat-alert').style.color = 'var(--praise)';
       }
       renderChips(); renderChart();
@@ -902,13 +938,10 @@ fetch('/api/v1/leaderboard?limit=100')
   .then(d => {
     LB_DATA = d.leaderboard || [];
     const totalTurns = LB_DATA.reduce((s, x) => s + x.evaluated_turns, 0);
-    const totalRoast = LB_DATA.reduce((s, x) => s + x.roast_count, 0);
-    const totalPraise = LB_DATA.reduce((s, x) => s + x.praise_count, 0);
-    document.getElementById('stat-turns').textContent = totalTurns.toLocaleString();
-    document.getElementById('stat-detail').textContent = `${totalRoast} 次开喷 · ${totalPraise} 次表扬 · ${d.total_models || 0} 个模型`;
+    document.getElementById('stat-turns').textContent = `${totalTurns.toLocaleString()} 轮`;
     document.getElementById('stat-users').textContent = `${d.total_contributors || 0} 人`;
     const latest = LB_DATA.map(x => x.last_updated_day).sort().pop() || '';
-    document.getElementById('updated-at').textContent = latest ? `最近更新：${latest}` : '';
+    document.getElementById('updated-at').textContent = latest ? `更新于 ${latest}` : '';
     renderLeaderboard();
   });
 loadTrends();

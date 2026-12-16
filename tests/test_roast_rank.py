@@ -92,9 +92,13 @@ class TestPrivacyGate(unittest.TestCase):
 
     def test_model_normalization_blocks_pii(self) -> None:
         self.assertIsNone(normalize_model_name("<synthetic>"))
+        self.assertIsNone(normalize_model_name("codex-auto-review"))
         self.assertIsNone(normalize_model_name("alice@example.com"))
         self.assertIsNone(normalize_model_name("https://evil.test/x"))
-        self.assertEqual(normalize_model_name("provider/Claude-Opus-5-5"), "claude-opus-5-5")
+        self.assertEqual(normalize_model_name("provider/Claude-Opus-5-5-medium"), "claude-opus-5-5")
+        self.assertEqual(normalize_model_name("deepseek-v4.1-flash-1214-direct"), "deepseek-v4.1-flash")
+        self.assertEqual(normalize_model_name("dsv4.1f-direct"), "deepseek-v4.1-flash")
+        self.assertEqual(normalize_model_name("gemini-4-neon-high"), "gemini-4-neon")
 
     def test_local_snippet_scrubber(self) -> None:
         raw = r"看下 C:\Users\alice\repo\a.py 里 sk-1234567890abcdef 和 alice@corp.com 的代码 ```print('hi')```"
@@ -177,10 +181,10 @@ class TestAdaptersAndHybridFlow(unittest.TestCase):
 
             payload = json.loads(payload_path.read_text(encoding="utf-8"))
             by_m = {m["model"]: m for m in payload["models"]}
-            # First Antigravity turn was NOT attributed!
-            self.assertEqual(by_m["gemini-4-neon-high"]["praise_count"], 1)
-            self.assertEqual(by_m["gemini-4-neon-high"]["roast_count"], 0)
-            self.assertEqual(by_m["gemini-4-neon-high"]["evaluated_turns"], 2)
+            # First Antigravity turn was NOT attributed! Effort suffix `-high` canonicalized to `gemini-4-neon`.
+            self.assertEqual(by_m["gemini-4-neon"]["praise_count"], 1)
+            self.assertEqual(by_m["gemini-4-neon"]["roast_count"], 0)
+            self.assertEqual(by_m["gemini-4-neon"]["evaluated_turns"], 2)
             self.assertEqual(by_m["claude-opus-5-5"]["roast_count"], 1)
             self.assertEqual(by_m["gpt-6.3-astra"]["praise_count"], 1)
             self.assertEqual(by_m["deepseek-v4"]["roast_count"], 1)
@@ -195,8 +199,8 @@ class TestAdaptersAndHybridFlow(unittest.TestCase):
 
             updated = json.loads(payload_path.read_text(encoding="utf-8"))
             by_m2 = {m["model"]: m for m in updated["models"]}
-            self.assertEqual(by_m2["gemini-4-neon-high"]["roast_count"], 1)
-            self.assertEqual(by_m2["gemini-4-neon-high"]["praise_count"], 1)
+            self.assertEqual(by_m2["gemini-4-neon"]["roast_count"], 1)
+            self.assertEqual(by_m2["gemini-4-neon"]["praise_count"], 1)
 
             # Dry-run succeeds
             self.assertEqual(cli.main(["submit", "--dry-run", "--cache-dir", str(cache)]), 0)
@@ -238,14 +242,14 @@ class TestAdaptersAndHybridFlow(unittest.TestCase):
                 # HTML leaderboard + trends API render cleanly
                 r_html = client.get("/")
                 self.assertEqual(r_html.status_code, 200)
-                self.assertIn("Model Roast-Rank", r_html.text)
+                self.assertIn("降智监控", r_html.text)
                 self.assertIn("/api/v1/trends", r_html.text)
 
                 tr = client.get("/api/v1/trends?days=0").json()
                 self.assertGreaterEqual(len(tr["days"]), 1)
-                self.assertIn("gemini-4-neon-high", tr["series"])
-                self.assertEqual(tr["series"]["gemini-4-neon-high"][0]["roast_count"], 1)
-                self.assertEqual(tr["series"]["gemini-4-neon-high"][0]["praise_count"], 1)
+                self.assertIn("gemini-4-neon", tr["series"])
+                self.assertEqual(tr["series"]["gemini-4-neon"][0]["roast_count"], 1)
+                self.assertEqual(tr["series"]["gemini-4-neon"][0]["praise_count"], 1)
             finally:
                 if old_key is None:
                     os.environ.pop("ROAST_RANK_API_KEY", None)

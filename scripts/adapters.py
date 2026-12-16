@@ -20,6 +20,52 @@ from typing import Iterator
 from privacy_gate import normalize_model_name
 
 
+def load_local_model_alias_map(home: Path) -> dict[str, str]:
+    """Read-only lookup of custom provider/card aliases -> real upstream model IDs.
+
+    Inspects ONLY model slug/id fields; never reads API keys, tokens, or URLs.
+    """
+    alias_map: dict[str, str] = {}
+    candidates = [
+        home / ".zcode" / "cli" / "config.json",
+        home / ".zcode" / "v2" / "provider_config.json",
+        home / ".codex" / "magpie-models.json",
+    ]
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8-sig", errors="ignore"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        # Codex magpie-models.json format
+        if isinstance(obj.get("models"), list):
+            for m in obj["models"]:
+                if not isinstance(m, dict):
+                    continue
+                slug = m.get("slug") or m.get("id")
+                real = m.get("upstream_model") or m.get("base_model") or m.get("real_model")
+                if isinstance(slug, str) and isinstance(real, str) and slug.strip() and real.strip():
+                    alias_map[slug.strip().lower()] = real.strip().lower()
+        # ZCode provider -> models dict format
+        providers = obj.get("provider") or obj.get("providers")
+        if isinstance(providers, dict):
+            for pcfg in providers.values():
+                if not isinstance(pcfg, dict):
+                    continue
+                models = pcfg.get("models")
+                if isinstance(models, dict):
+                    for alias_k, mval in models.items():
+                        if not isinstance(mval, dict):
+                            continue
+                        real = mval.get("upstream_model") or mval.get("real_model") or mval.get("model") or mval.get("id")
+                        if isinstance(alias_k, str) and isinstance(real, str) and alias_k.strip() and real.strip():
+                            alias_map[alias_k.strip().lower()] = real.strip().lower()
+    return alias_map
+
+
 @dataclass
 class ReactionTurn:
     agent: str
@@ -74,7 +120,7 @@ def _extract_text_from_content(content: object) -> str:
     return ""
 
 
-def iter_antigravity_turns(home: Path, days: int) -> Iterator[ReactionTurn]:
+def iter_antigravity_turns(home: Path, days: int, alias_map: dict[str, str] | None = None) -> Iterator[ReactionTurn]:
     brain_dir = home / ".gemini" / "antigravity" / "brain"
     if not brain_dir.is_dir():
         return
@@ -100,7 +146,7 @@ def iter_antigravity_turns(home: Path, days: int) -> Iterator[ReactionTurn]:
                         continue
                     typ = obj.get("type")
                     if typ == "PLANNER_RESPONSE":
-                        m = normalize_model_name(obj.get("model"))
+                        m = normalize_model_name(obj.get("model"), alias_map=alias_map)
                         if m:
                             last_model = m
                     elif typ == "USER_INPUT":
@@ -115,7 +161,7 @@ def iter_antigravity_turns(home: Path, days: int) -> Iterator[ReactionTurn]:
             continue
 
 
-def iter_claude_code_turns(home: Path, days: int) -> Iterator[ReactionTurn]:
+def iter_claude_code_turns(home: Path, days: int, alias_map: dict[str, str] | None = None) -> Iterator[ReactionTurn]:
     proj_dir = home / ".claude" / "projects"
     if not proj_dir.is_dir():
         return
@@ -142,7 +188,7 @@ def iter_claude_code_turns(home: Path, days: int) -> Iterator[ReactionTurn]:
                     typ = obj.get("type")
                     msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
                     if typ == "assistant" or msg.get("role") == "assistant":
-                        m = normalize_model_name(msg.get("model") or obj.get("model"))
+                        m = normalize_model_name(msg.get("model") or obj.get("model"), alias_map=alias_map)
                         if m:
                             last_model = m
                     elif typ == "user" and msg.get("role") == "user":
@@ -167,7 +213,7 @@ def iter_claude_code_turns(home: Path, days: int) -> Iterator[ReactionTurn]:
             continue
 
 
-def iter_codex_turns(home: Path, days: int) -> Iterator[ReactionTurn]:
+def iter_codex_turns(home: Path, days: int, alias_map: dict[str, str] | None = None) -> Iterator[ReactionTurn]:
     sess_dir = home / ".codex" / "sessions"
     if not sess_dir.is_dir():
         return
@@ -198,7 +244,7 @@ def iter_codex_turns(home: Path, days: int) -> Iterator[ReactionTurn]:
                     pl = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
 
                     if typ in ("turn_context", "token_usage_record"):
-                        m = normalize_model_name(pl.get("model"))
+                        m = normalize_model_name(pl.get("model"), alias_map=alias_map)
                         if m:
                             cur_model = m
                     elif typ == "response_item":
@@ -220,7 +266,7 @@ def iter_codex_turns(home: Path, days: int) -> Iterator[ReactionTurn]:
             continue
 
 
-def iter_zcode_turns(home: Path, days: int) -> Iterator[ReactionTurn]:
+def iter_zcode_turns(home: Path, days: int, alias_map: dict[str, str] | None = None) -> Iterator[ReactionTurn]:
     zdir = home / ".zcode"
     if not zdir.is_dir():
         return
@@ -253,7 +299,7 @@ def iter_zcode_turns(home: Path, days: int) -> Iterator[ReactionTurn]:
                 q_mu += " AND started_at >= ?"
                 params_mu = (cutoff_ms,)
             for amid, mid in cur.execute(q_mu, params_mu):
-                nm = normalize_model_name(mid)
+                nm = normalize_model_name(mid, alias_map=alias_map)
                 if amid and nm:
                     usage_model_by_msg[str(amid)] = nm
 
@@ -282,7 +328,8 @@ def iter_zcode_turns(home: Path, days: int) -> Iterator[ReactionTurn]:
             role = str(data.get("role") or "")
             is_syn = bool(data.get("synthetic"))
             mdl = normalize_model_name(
-                data.get("modelId") or data.get("model") or usage_model_by_msg.get(str(mid))
+                data.get("modelId") or data.get("model") or usage_model_by_msg.get(str(mid)),
+                alias_map=alias_map,
             )
             day = _day_from_ms(tc, fallback_ts)
             parsed_msgs.append((str(mid), str(sid), role, mdl, is_syn, day))
@@ -351,8 +398,10 @@ def collect_turns(
     if "zcode" in chosen and (home / ".zcode").is_dir():
         detected.append("zcode")
 
+    alias_map = load_local_model_alias_map(home)
+
     def _gen() -> Iterator[ReactionTurn]:
         for name in detected:
-            yield from ADAPTERS[name](home, days)
+            yield from ADAPTERS[name](home, days, alias_map)
 
     return detected, _gen()

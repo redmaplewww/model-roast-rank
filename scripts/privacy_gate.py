@@ -60,8 +60,30 @@ class PrivacyViolationError(ValueError):
     """Raised when an outbound payload fails strict anonymization rules."""
 
 
-def normalize_model_name(raw: str | None) -> str | None:
-    """Normalize a raw model identifier into a safe canonical slug, or None if invalid."""
+NON_MODEL_NAMES = frozenset({
+    "unknown", "none", "null", "<synthetic>", "synthetic", "default",
+    "codex-auto-review", "auto-review", "review-agent", "subagent",
+})
+MODEL_SHORTHAND_MAP = {
+    "dsv4.1f": "deepseek-v4.1-flash",
+    "dsv41f": "deepseek-v4.1-flash",
+    "dsv4f": "deepseek-v4-flash",
+    "dsv4p": "deepseek-v4-pro",
+    "ds-v4.1-flash": "deepseek-v4.1-flash",
+    "ds-v4-flash": "deepseek-v4-flash",
+    "ds-v4-pro": "deepseek-v4-pro",
+    "dsr1": "deepseek-r1",
+    "dsv3": "deepseek-v3",
+    "glm5.3": "glm-5.3",
+    "glm5.4": "glm-5.4",
+}
+_ROUTING_SUFFIX_RE = re.compile(r"-(?:direct|relay|proxy|backup|mirror|official|channel|route|gateway|api)$")
+_DATE_SUFFIX_RE = re.compile(r"-(?:20\d{6}|\d{4})$")
+_EFFORT_SUFFIX_RE = re.compile(r"-(?:xhigh|high|medium|low|minimal)$")
+
+
+def normalize_model_name(raw: str | None, alias_map: dict[str, str] | None = None) -> str | None:
+    """Normalize a raw/custom model identifier into its real upstream canonical slug, or None if invalid/non-model."""
     if not raw or not isinstance(raw, str):
         return None
     raw_stripped = raw.strip()
@@ -71,8 +93,16 @@ def normalize_model_name(raw: str | None) -> str | None:
     for pat in FORBIDDEN_PATTERNS:
         if pat.search(raw_stripped):
             return None
+
     s = raw_stripped.lower()
-    if s in {"unknown", "none", "null", "<synthetic>", "synthetic", "default"}:
+    if alias_map:
+        mapped = alias_map.get(s)
+        if not mapped and "/" in s:
+            mapped = alias_map.get(s.split("/")[-1])
+        if mapped:
+            s = mapped.strip().lower()
+
+    if s in NON_MODEL_NAMES or "auto-review" in s:
         return None
     # Strip common provider prefixes like "aispot-gpt/gpt-6.3-astra" -> "gpt-6.3-astra"
     if "/" in s:
@@ -82,6 +112,20 @@ def normalize_model_name(raw: str | None) -> str | None:
     # Replace spaces or unsupported chars with hyphen
     s = re.sub(r"[^a-z0-9._:-]+", "-", s).strip("-._:")
     if not s or len(s) > 80:
+        return None
+
+    # Iteratively strip custom routing/channel/snapshot-date/effort suffixes
+    while True:
+        prev = s
+        s = _ROUTING_SUFFIX_RE.sub("", s)
+        s = _DATE_SUFFIX_RE.sub("", s)
+        s = _EFFORT_SUFFIX_RE.sub("", s)
+        s = s.strip("-._:")
+        if s == prev or not s:
+            break
+
+    s = MODEL_SHORTHAND_MAP.get(s, s)
+    if not s or len(s) > 80 or s in NON_MODEL_NAMES or "auto-review" in s:
         return None
     for pat in FORBIDDEN_PATTERNS:
         if pat.search(s):
@@ -141,15 +185,29 @@ def build_sanitized_payload(
 ) -> dict[str, Any]:
     """Construct and strictly validate the outbound anonymized statistics payload."""
     clean_agents = sorted({a for a in agent_sources if a in ALLOWED_AGENTS})
-    models_list: list[dict[str, Any]] = []
-    for raw_model, stats in sorted(model_counts.items()):
+    merged_models: dict[str, dict[str, int]] = {}
+    for raw_model, stats in model_counts.items():
         norm = normalize_model_name(raw_model)
         if not norm:
             continue
+        b = merged_models.setdefault(
+            norm, {"roast_count": 0, "praise_count": 0, "neutral_turns": 0, "evaluated_turns": 0}
+        )
         roast = int(stats.get("roast_count", 0))
         praise = int(stats.get("praise_count", 0))
         evaluated = int(stats.get("evaluated_turns", 0))
         neutral = int(stats.get("neutral_turns", max(0, evaluated - roast - praise)))
+        b["roast_count"] += roast
+        b["praise_count"] += praise
+        b["neutral_turns"] += neutral
+        b["evaluated_turns"] += evaluated
+
+    models_list: list[dict[str, Any]] = []
+    for norm, b in sorted(merged_models.items()):
+        roast = b["roast_count"]
+        praise = b["praise_count"]
+        evaluated = b["evaluated_turns"]
+        neutral = b["neutral_turns"]
         if evaluated <= 0 and roast == 0 and praise == 0:
             continue
         if evaluated < roast + praise:
